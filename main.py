@@ -8,7 +8,7 @@ from datetime import datetime, timezone, timedelta
 from concurrent.futures import ThreadPoolExecutor
 from dotenv import load_dotenv
 import pymongo
-from pyrogram import Client, filters, idle
+from pyrogram import Client, filters
 from pyrogram.types import (
     InlineKeyboardMarkup, InlineKeyboardButton, 
     ForceReply, ReplyKeyboardMarkup, KeyboardButton
@@ -16,7 +16,6 @@ from pyrogram.types import (
 from pyrogram.errors import FloodWait, RPCError
 import logging
 import signal
-import sys
 
 load_dotenv()
 
@@ -33,13 +32,19 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+def _env_int(name: str, default: int = 0) -> int:
+    try:
+        return int(os.getenv(name, str(default)).strip() or default)
+    except ValueError:
+        return default
+
 # ==================== BOT CONFIGURATION ====================
-API_ID = int(os.getenv("API_ID", "0"))
+API_ID = _env_int("API_ID", 0)
 API_HASH = os.getenv("API_HASH", "")
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
-CHANNEL_ID = int(os.getenv("CHANNEL_ID", "0"))
-BOT_USERNAME = os.getenv("BOT_USERNAME", "")
+ADMIN_ID = _env_int("ADMIN_ID", 0)
+CHANNEL_ID = _env_int("CHANNEL_ID", 0)
+BOT_USERNAME = os.getenv("BOT_USERNAME", "").lstrip("@")
 MONGO_URI = os.getenv("MONGO_URI", "mongodb://localhost:27017")
 MONGO_DB = os.getenv("MONGO_DB", "dating_bot")
 
@@ -48,8 +53,6 @@ MAX_WORKERS = 16
 BULK_OPERATION_SIZE = 50
 RATE_LIMIT_DELAY = 0.1
 
-# Create directories for media storage
-os.makedirs("media_storage", exist_ok=True)
 os.makedirs("user_media", exist_ok=True)
 
 # ==================== DATABASE SETUP ====================
@@ -140,12 +143,12 @@ async def run_blocking(fn, *args, **kwargs):
     max_retries = 3
     for attempt in range(max_retries):
         try:
-            loop = asyncio.get_event_loop()
+            loop = asyncio.get_running_loop()
             return await loop.run_in_executor(executor, lambda: fn(*args, **kwargs))
         except (pymongo.errors.ConnectionFailure, pymongo.errors.ServerSelectionTimeoutError) as e:
             if attempt < max_retries - 1:
                 logger.warning(f"DB connection error (attempt {attempt + 1}): {e}, retrying...")
-                await asyncio.sleep(0.5 * (attempt + 1))  # Exponential backoff
+                await asyncio.sleep(0.5 * (2 ** attempt))
                 continue
             logger.error(f"DB operation failed after {max_retries} attempts: {e}")
             raise
@@ -406,12 +409,6 @@ class DatingBot:
             t = await temp_get(uid) or {}
 
             await update_user_stats(uid, "messages_sent")
-            
-            if message.media:
-                # Use self.save_media_base64 instead of the global function
-                media_file = await self.save_media_base64(message.media, "media", uid)
-                if media_file:
-                    await save_admin_log("media_upload", uid, {"file_path": media_file})
 
             if t.get("creating_profile"):
                 await self.handle_profile_creation(client, message, uid, t)
@@ -699,7 +696,11 @@ class DatingBot:
         @self.app.on_callback_query(filters.regex("^confirm_delete$"))
         async def confirm_delete_cb(client, cb):
             uid = cb.from_user.id
-            await save_user_partial(uid, {"profile": None, "unique_code": None})
+            await run_blocking(
+                users.update_one,
+                {"user_id": uid},
+                {"$unset": {"profile": "", "unique_code": ""}},
+            )
             await save_admin_log("profile_deleted", uid, {})
             await cb.message.edit_text("✅ **Profile deleted successfully!**")
             await cb.message.reply_text(
@@ -785,24 +786,25 @@ class DatingBot:
                         post_content = post_content.split("•", 1)[1].split("\n\n", 1)[-1]
                     
                     posts_text += f"**{i}. ** {post_content[:100]}...\n\n"
-                except:
+                except Exception:
                     posts_text += f"**{i}. ** [Post not available]\n\n"
-            
-            posts_text += f"🔗 View all posts in channel: @hucrus"
             
             kb = InlineKeyboardMarkup([
                 [InlineKeyboardButton("💬 Start Chat", callback_data=f"anon_start_{target_id}")],
                 [InlineKeyboardButton("🔙 Back", callback_data="close_view")]
             ])
             
-            await cb.message.edit_text(posts_text, reply_markup=kb)
+            if cb.message.photo or cb.message.caption:
+                await cb.message.edit_caption(posts_text, reply_markup=kb)
+            else:
+                await cb.message.edit_text(posts_text, reply_markup=kb)
             await cb.answer()
 
         @self.app.on_callback_query(filters.regex("^close_view$"))
         async def close_view_cb(client, cb):
             try:
                 await cb.message.delete()
-            except:
+            except Exception:
                 pass
             await cb.answer()
 
@@ -1079,15 +1081,12 @@ class DatingBot:
     async def private_router(self, client, message):
         """Handle messages that don't match any specific command"""
         uid = message.from_user.id
+        user_doc = await get_user(uid)
+        if user_doc and user_doc.get("banned"):
+            return
         t = await temp_get(uid) or {}
 
         await update_user_stats(uid, "messages_sent")
-        
-        if message.media:
-            # Use self.save_media_base64 instead of the global function
-            media_file = await self.save_media_base64(message.media, "media", uid)
-            if media_file:
-                await save_admin_log("media_upload", uid, {"file_path": media_file})
 
         if t.get("creating_profile"):
             await self.handle_profile_creation(client, message, uid, t)
@@ -1317,9 +1316,10 @@ class DatingBot:
             await update_user_stats(uid, "posts_created")
             await save_admin_log("post_created", uid, {"post_id": sent.id})
             
-            try:
-                link = f"https://t.me/c/{str(CHANNEL_ID)[4:]}/{sent.id}"
-            except:
+            ch_str = str(CHANNEL_ID)
+            if ch_str.startswith("-100") and len(ch_str) > 4:
+                link = f"https://t.me/c/{ch_str[4:]}/{sent.id}"
+            else:
                 link = f"Post ID: {sent.id}"
             
             await message.reply_text(f"✅ **Post Published Successfully!**\n\n🔗 {link}")
