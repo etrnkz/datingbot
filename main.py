@@ -88,14 +88,12 @@ def sanitize_input(text, max_length=1000):
     # Remove excessive whitespace and limit length
     text = text.strip()[:max_length]
     
-    # Remove potential spam patterns
     spam_patterns = [
         r'(.)\1{10,}',  # Repeated characters
-        r'[^\w\s\.\,\!\?\-\(\)]{3,}',  # Excessive special chars
     ]
     
     for pattern in spam_patterns:
-        text = re.sub(pattern, '', text)
+        text = re.sub(pattern, r'\1\1\1', text)
     
     return text.strip()
 
@@ -104,12 +102,11 @@ def is_spam_content(text):
     if not text:
         return False
     
-    # Check for spam indicators
     spam_indicators = [
-        len(text) > 2000,  # Too long
-        text.count('http') > 2,  # Multiple links
-        len(set(text.lower())) < 5,  # Too few unique characters
-        text.upper() == text and len(text) > 20,  # All caps
+        len(text) > 2000,
+        text.count('http') > 3,
+        len(text) >= 12 and len(set(text.lower())) < 5,
+        text.upper() == text and len(text) > 40 and any(c.isalpha() for c in text),
     ]
     
     return any(spam_indicators)
@@ -459,6 +456,15 @@ class DatingBot:
                     return
                     
                 t = await temp_get(uid) or {}
+                if t.get("editing_profile") and t.get("edit_field") == "gender":
+                    user_doc = await get_user(uid)
+                    if user_doc and user_doc.get("profile"):
+                        user_doc["profile"]["gender"] = gen
+                        await save_user_partial(uid, {"profile": user_doc["profile"]})
+                    await temp_del(uid)
+                    await cb.message.edit_text(f"✅ Gender updated to {gen}!")
+                    await cb.answer("Gender updated")
+                    return
                 if not t.get("creating_profile"):
                     await cb.answer("No profile creation in progress.", show_alert=True)
                     return
@@ -596,7 +602,7 @@ class DatingBot:
             min_age = t.get("min_age")
             max_age = t.get("max_age")
 
-            query = {}
+            query = {"banned": {"$ne": True}}
             if gender:
                 query["profile.gender"] = gender
             if min_age is not None and max_age is not None:
@@ -665,6 +671,7 @@ class DatingBot:
             }
             
             if field == "gender":
+                await temp_set(uid, {"editing_profile": True, "edit_field": "gender"})
                 kb = InlineKeyboardMarkup([
                     [
                         InlineKeyboardButton("👨 Male", callback_data="prof_gen_Male"),
@@ -674,7 +681,8 @@ class DatingBot:
                 ])
                 await cb.message.edit_text("Select your new gender:", reply_markup=kb)
             else:
-                await temp_set(uid, {"editing_profile": True, "edit_field": field})
+                mapped_field = "looking_for" if field == "looking" else field
+                await temp_set(uid, {"editing_profile": True, "edit_field": mapped_field})
                 prompt = field_prompts.get(field, f"Send your new {field}:")
                 await cb.message.reply_text(prompt, reply_markup=ForceReply())
             
@@ -693,8 +701,8 @@ class DatingBot:
             uid = cb.from_user.id
             await save_user_partial(uid, {"profile": None, "unique_code": None})
             await save_admin_log("profile_deleted", uid, {})
-            await cb.message.edit_text(
-                "✅ **Profile deleted successfully!**\n\n"
+            await cb.message.edit_text("✅ **Profile deleted successfully!**")
+            await cb.message.reply_text(
                 "You can create a new profile anytime using the buttons below.",
                 reply_markup=get_main_keyboard()
             )
@@ -1250,13 +1258,17 @@ class DatingBot:
                 await message.reply_text("Please send your age as a number:")
             return
 
-        elif edit_field in ["city", "looking_for", "bio"]:
-            new_value = (message.text or "").strip()
+        elif edit_field in ["city", "looking", "looking_for", "bio"]:
+            target_field = "looking_for" if edit_field == "looking" else edit_field
+            new_value = sanitize_input(message.text or "", max_length=500 if target_field == "bio" else 120)
+            if not new_value or is_spam_content(new_value):
+                await message.reply_text("Please enter valid text:")
+                return
             user_doc = await get_user(uid)
             if user_doc and user_doc.get("profile"):
-                user_doc["profile"][edit_field] = new_value
-                await save_user_partial(uid, user_doc)
-                await message.reply_text(f"✅ {edit_field.replace('_', ' ').title()} updated!", 
+                user_doc["profile"][target_field] = new_value
+                await save_user_partial(uid, {"profile": user_doc["profile"]})
+                await message.reply_text(f"✅ {target_field.replace('_', ' ').title()} updated!", 
                                       reply_markup=get_main_keyboard())
             await temp_del(uid)
             return
@@ -1346,7 +1358,7 @@ class DatingBot:
         max_age = t.get("max_age")
 
         # Build MongoDB query with proper validation
-        query = {"profile": {"$exists": True}, "user_id": {"$ne": uid}}
+        query = {"profile": {"$exists": True}, "user_id": {"$ne": uid}, "banned": {"$ne": True}}
         
         if gender and gender != "Any":
             query["profile.gender"] = gender
@@ -1445,7 +1457,7 @@ class DatingBot:
         kb = InlineKeyboardMarkup([
             [InlineKeyboardButton("💬 Reply Anonymously", callback_data=f"anon_start_{uid}")],
             [InlineKeyboardButton(f"👤 View Profile ({sender_code})", 
-                               url=f"t.me/{BOT_USERNAME}?start=profile_{sender_code}")]
+                               url=f"https://t.me/{BOT_USERNAME}?start=profile_{sender_code}")]
         ])
         
         try:
@@ -1453,16 +1465,19 @@ class DatingBot:
                 header = f"💌 **Anonymous message from user** `{sender_code}`\n\n"
                 await client.send_message(target_id, f"{header}{text_content}", reply_markup=kb)
                 await save_admin_log("anon_message", uid, {
-                    "target": target_id, 
-                    "message_preview": text_content[:100],
-                    "sender_code": sender_code
+                    "target": target_id,
+                    "sender_code": sender_code,
+                    "type": "text",
                 })
             else:
                 header = f"💌 **Anonymous media from user** `{sender_code}`"
                 await message.copy(target_id)
                 await client.send_message(target_id, header, reply_markup=kb)
-                if message.media:
-                    await self.save_media_base64(message.media, "anon_media", uid)
+                await save_admin_log("anon_message", uid, {
+                    "target": target_id,
+                    "sender_code": sender_code,
+                    "type": "media",
+                })
             
             await update_user_stats(uid, "anon_messages_sent")
             await message.reply_text("✅ **Message sent anonymously!**")

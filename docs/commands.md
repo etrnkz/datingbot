@@ -2,9 +2,10 @@
 
 ## User
 
-- `/start` — Create or view your anonymous profile menu.
-- `/search` — Browse profiles with filters.
-- `/delete` — Delete your posted profile.
+- `/start` — Open the main menu (also handles deep links to profiles).
+- `/stopanon` — End an active anonymous chat session.
+
+Profile creation, editing, search, and post creation are driven by the main reply keyboard and inline buttons.
 
 ## Admin
 
