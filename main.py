@@ -119,15 +119,30 @@ user_last_action = {}
 RATE_LIMIT_SECONDS = 2
 
 def check_rate_limit(user_id):
-    """Simple rate limiting check"""
+    """Simple rate limiting check with periodic pruning."""
     now = get_utc_now().timestamp()
+    if len(user_last_action) > 5000:
+        cutoff = now - (RATE_LIMIT_SECONDS * 10)
+        for uid, ts in list(user_last_action.items()):
+            if ts < cutoff:
+                user_last_action.pop(uid, None)
     last_time = user_last_action.get(user_id, 0)
-    
     if now - last_time < RATE_LIMIT_SECONDS:
         return False
-    
     user_last_action[user_id] = now
     return True
+
+
+def ensure_indexes():
+    """Create MongoDB indexes and TTL on temp sessions."""
+    try:
+        users.create_index("user_id", unique=True)
+        users.create_index("unique_code", unique=True, sparse=True)
+        posts.create_index([("user_id", pymongo.ASCENDING), ("date", pymongo.DESCENDING)])
+        temp.create_index("created_at", expireAfterSeconds=86400)
+        logger.info("MongoDB indexes ensured.")
+    except Exception as e:
+        logger.warning(f"Index setup skipped: {e}")
 
 AGE_RANGES = [
     ("18-22", 18, 22),
@@ -723,32 +738,39 @@ class DatingBot:
         @self.app.on_callback_query(filters.regex("^anon_start_"))
         async def anon_start_cb(client, cb):
             uid = cb.from_user.id
+            sender_user = await get_user(uid)
+            if sender_user and sender_user.get("banned"):
+                await cb.answer("You are banned from using this bot.", show_alert=True)
+                return
+
             target_id_str = cb.data.split("_", 2)[2]
-            
             try:
                 target_id = int(target_id_str)
-            except:
+            except ValueError:
                 await cb.answer("Invalid target.", show_alert=True)
                 return
-                
-            # Get target user info for the header
+
+            if target_id == uid:
+                await cb.answer("You cannot start an anonymous chat with yourself.", show_alert=True)
+                return
+
             target_user = await get_user(target_id)
-            target_code = target_user.get("unique_code", "????") if target_user else "????"
-            
-            # Get sender user info for the header
-            sender_user = await get_user(uid)
+            if not target_user or target_user.get("banned"):
+                await cb.answer("User is not available.", show_alert=True)
+                return
+
+            target_code = target_user.get("unique_code", "????")
             sender_code = sender_user.get("unique_code", "????") if sender_user else "????"
-            
-            # Update message to show chat started
+
             try:
                 new_text = (cb.message.caption or cb.message.text or "") + f"\n\n🔒 **Anonymous chat started!**\n• With user: `{target_code}`\n• Your code: `{sender_code}`\n\n💬 Send messages here to chat anonymously.\nUse /stopanon to end chat."
                 try:
                     await cb.message.edit_caption(caption=new_text, reply_markup=None)
-                except:
+                except Exception:
                     await cb.message.edit_text(new_text, reply_markup=None)
-            except:
+            except Exception:
                 pass
-                
+
             await temp_set(uid, {"in_anon": True, "anon_target": target_id})
             await save_admin_log("anon_chat_started", uid, {"target": target_id, "target_code": target_code})
             await cb.answer(f"Anonymous chat started with user {target_code}! Send messages here.")
@@ -891,43 +913,50 @@ class DatingBot:
                     await message.reply_text("❌ Broadcast message cannot be empty.")
                     return
                 
-                # Get all non-banned users
-                all_users = await run_blocking(lambda: list(users.find({"banned": {"$ne": True}})))
+                all_ids = await run_blocking(
+                    lambda: [u["user_id"] for u in users.find({"banned": {"$ne": True}}, {"user_id": 1})]
+                )
                 
-                if not all_users:
+                if not all_ids:
                     await message.reply_text("❌ No users found to broadcast to.")
                     return
                 
                 success = 0
                 failed = 0
+                sem = asyncio.Semaphore(10)
+                status_msg = await message.reply_text(f"📡 Broadcasting to {len(all_ids)} users...")
                 
-                status_msg = await message.reply_text(f"📡 Broadcasting to {len(all_users)} users...")
-                
-                async def send_to_user(user):
+                async def send_to_user(target_uid):
                     nonlocal success, failed
-                    try:
-                        await self.app.send_message(user["user_id"], f"📢 **Admin Broadcast**\n\n{broadcast_text}")
-                        success += 1
-                        await asyncio.sleep(RATE_LIMIT_DELAY)
-                    except Exception as e:
-                        failed += 1
-                        logger.warning(f"Failed to send broadcast to {user['user_id']}: {e}")
+                    async with sem:
+                        for attempt in range(2):
+                            try:
+                                await self.app.send_message(target_uid, f"📢 **Admin Broadcast**\n\n{broadcast_text}")
+                                success += 1
+                                return
+                            except FloodWait as fw:
+                                if attempt == 0:
+                                    await asyncio.sleep(fw.value)
+                                    continue
+                                failed += 1
+                            except Exception as e:
+                                failed += 1
+                                logger.warning(f"Failed to send broadcast to {target_uid}: {e}")
+                                return
                 
                 batch_size = BULK_OPERATION_SIZE
-                for i in range(0, len(all_users), batch_size):
-                    batch = all_users[i:i + batch_size]
-                    await asyncio.gather(*[send_to_user(user) for user in batch], return_exceptions=True)
+                for i in range(0, len(all_ids), batch_size):
+                    batch = all_ids[i:i + batch_size]
+                    await asyncio.gather(*(send_to_user(u_id) for u_id in batch), return_exceptions=True)
                     await asyncio.sleep(1)
-                    
-                    # Update status every batch
-                    if i % (batch_size * 5) == 0:  # Update every 5 batches
+                    if i % (batch_size * 5) == 0:
                         try:
-                            await status_msg.edit_text(f"📡 Broadcasting... {i + len(batch)}/{len(all_users)} processed")
-                        except:
+                            await status_msg.edit_text(f"📡 Broadcasting... {i + len(batch)}/{len(all_ids)} processed")
+                        except Exception:
                             pass
                 
                 await status_msg.edit_text(f"📊 **Broadcast Complete**\n✅ Success: {success}\n❌ Failed: {failed}")
-                await save_admin_log("broadcast_sent", message.from_user.id, {"success": success, "failed": failed, "total": len(all_users)})
+                await save_admin_log("broadcast_sent", message.from_user.id, {"success": success, "failed": failed, "total": len(all_ids)})
                 
             except Exception as e:
                 logger.error(f"Error in broadcast command: {e}")
@@ -1593,6 +1622,9 @@ class DatingBot:
 # ==================== MAIN EXECUTION ====================
 async def main():
     """Main entry point"""
+    if not API_ID or not API_HASH or not BOT_TOKEN:
+        raise SystemExit("Missing API_ID, API_HASH, or BOT_TOKEN in .env")
+    await run_blocking(ensure_indexes)
     bot = DatingBot()
     await bot.run()
 
